@@ -127,6 +127,11 @@ public class RegisterResponseProcessor extends SIPResponseProcessorAbstract {
 			SipTransactionInfo sipTransactionInfo = new SipTransactionInfo(response);
 			try {
 				sipCommanderForPlatform.register(platform, sipTransactionInfo, www, null, null, subscribe.getSipTransactionInfo().getExpires()  > 0);
+			} catch (Gb35114Exception e) {
+				// 证书未就绪（尚未签发 / 已吊销 / 未绑定）是配置问题而非系统故障：
+				// 与 PlatformServiceImpl#sendRegister 同口径，warn 且不带堆栈。
+				// 本次注册到此为止：答不了挑战，下一轮丢失检测会重试，证书就绪后自然恢复。
+				log.warn("[GB35114级联] 平台 {} 无法应答国密挑战：{}", platFormServerGbId, e.getMessage());
 			} catch (SipException | InvalidArgumentException | ParseException e) {
 				log.error("[命令发送失败] 国标级联 再次注册: {}", e.getMessage());
 			}
@@ -137,9 +142,16 @@ public class RegisterResponseProcessor extends SIPResponseProcessorAbstract {
 				// GB35114 A 级：200 带 SecurityInfo 时校验并落 VKEK（本平台作为下级的 UAC 侧）。
 				String securityInfo = Gb35114SipHeaders.rawHeaderValue(response, "SecurityInfo");
 				if (gb35114SecurityService.isEnabled() && securityInfo != null && !securityInfo.isEmpty()) {
-					Gb35114DeviceStateMachine machine = gb35114SecurityService.uacStateMachine(
-							platform.getDeviceGBId(), platform.getServerGBId(),
-							platform.getDeviceCertId(), platform.getPlatformCertId());
+					// 证书未就绪（尚未签发 / 已吊销 / 未绑定）是配置问题而非系统故障：
+					// warn 且不带堆栈，与下方校验 SecurityInfo 失败的处理同口径，不打断上线流程。
+					Gb35114DeviceStateMachine machine = null;
+					try {
+						machine = gb35114SecurityService.uacStateMachine(
+								platform.getDeviceGBId(), platform.getServerGBId(),
+								platform.getDeviceCertId(), platform.getPlatformCertId());
+					} catch (Gb35114Exception e) {
+						log.warn("[GB35114级联] 平台 {} 已注册但未建立国密会话：{}", platform.getServerGBId(), e.getMessage());
+					}
 					if (machine != null) {
 						try {
 							machine.verifyOk(securityInfo);

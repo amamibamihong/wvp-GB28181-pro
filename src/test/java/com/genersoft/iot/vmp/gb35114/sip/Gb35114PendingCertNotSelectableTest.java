@@ -136,7 +136,7 @@ class Gb35114PendingCertNotSelectableTest {
     void loadIdentityReportsNotIssuedInsteadOfNpe() throws Exception {
         when(certMapper.query(30)).thenReturn(pendingRecord(30, Gb35114Cert.TYPE_DEVICE_IDENTITY));
 
-        IllegalStateException e = assertThrows(IllegalStateException.class,
+        Gb35114Exception e = assertThrows(Gb35114Exception.class,
                 () -> service.loadIdentity(30));
         assertTrue(e.getMessage().contains("尚未签发"), "实际: " + e.getMessage());
         assertFalse(e.getMessage().contains("String.length()"),
@@ -148,7 +148,7 @@ class Gb35114PendingCertNotSelectableTest {
     void loadCertReportsNotIssuedInsteadOfNpe() throws Exception {
         when(certMapper.query(31)).thenReturn(pendingRecord(31, Gb35114Cert.TYPE_DEVICE_IDENTITY));
 
-        IllegalStateException e = assertThrows(IllegalStateException.class,
+        Gb35114Exception e = assertThrows(Gb35114Exception.class,
                 () -> service.loadCert(31));
         assertTrue(e.getMessage().contains("尚未签发"), "实际: " + e.getMessage());
     }

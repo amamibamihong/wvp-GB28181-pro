@@ -21,6 +21,7 @@ import com.genersoft.iot.vmp.gb28181.task.platformStatus.PlatformRegisterTaskInf
 import com.genersoft.iot.vmp.gb28181.task.platformStatus.PlatformStatusTaskRunner;
 import com.genersoft.iot.vmp.gb28181.transmit.cmd.ISIPCommanderForPlatform;
 import com.genersoft.iot.vmp.gb35114.cert.service.IGb35114CertService;
+import com.genersoft.iot.vmp.gb35114.sip.Gb35114Exception;
 import com.genersoft.iot.vmp.gb28181.utils.SipUtils;
 import com.genersoft.iot.vmp.media.bean.MediaInfo;
 import com.genersoft.iot.vmp.media.bean.MediaServer;
@@ -35,6 +36,8 @@ import com.genersoft.iot.vmp.service.bean.*;
 import com.genersoft.iot.vmp.service.redisMsg.IRedisRpcService;
 import com.genersoft.iot.vmp.storager.IRedisCatchStorage;
 import com.genersoft.iot.vmp.vmanager.bean.ErrorCode;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.pagehelper.PageHelper;
 import com.github.pagehelper.PageInfo;
 import gov.nist.javax.sip.message.SIPResponse;
@@ -123,6 +126,16 @@ public class PlatformServiceImpl implements IPlatformService {
      */
     @Autowired(required = false)
     private IGb35114CertService gb35114CertService;
+
+    /**
+     * 已提示过的「GB35114 证书未就绪」原因，key 为 {@code 上级国标编码|原因}。
+     *
+     * <p>只用于日志去重（见 {@link #logGb35114NotReady}），带过期时间，长期运行不会无限增长。
+     */
+    private final Cache<String, String> gb35114NotReadyLogged = Caffeine.newBuilder()
+            .expireAfterWrite(1, TimeUnit.HOURS)
+            .maximumSize(1000)
+            .build();
 
     /**
      * 启动流程里「对仍在有效期的平台发送注销」这一步是否已经结束。
@@ -229,9 +242,33 @@ public class PlatformServiceImpl implements IPlatformService {
                 log.info("[国标级联] {}（{}）,注册失败", platform.getName(), platform.getServerGBId());
                 offline(platform);
             }, null);
+        } catch (Gb35114Exception e) {
+            // 「证书尚未签发 / 未配置 / 已吊销 / 不持有私钥」是证书还没配好的正常业务状态，不是系统故障：
+            // statusLostCheck 每 20 秒重试一次，按 error 记会刷出成百上千条带堆栈的错误并淹没真正的故障。
+            // 与设备注册侧（RegisterRequestProcessor）同口径：warn、不带堆栈、同一条原因只记一次，
+            // 证书配好后下一轮检测会自动恢复注册。
+            logGb35114NotReady(platform, e.getMessage());
         } catch (InvalidArgumentException | ParseException | SipException e) {
             log.error("[命令发送失败] 国标级联: {}", e.getMessage());
         }
+    }
+
+    /**
+     * GB35114 证书未就绪时的一条告警，按「上级平台 + 原因」去重。
+     *
+     * <p>{@link #statusLostCheck()} 每 20 秒对未注册的启用平台重发一次注册，证书没配好时
+     * 每次都会落到同一条拒绝原因上。不去重的话，一个待签发证书就能在日志里刷出
+     * 十几万条记录，真正需要关注的告警反而被淹没。原因变了（例如从「尚未签发」
+     * 变成「已吊销」）会重新记一次，配置恢复后再出问题也还能再看到。
+     */
+    private void logGb35114NotReady(Platform platform, String reason) {
+        String key = platform.getServerGBId() + "|" + reason;
+        String previous = gb35114NotReadyLogged.asMap().putIfAbsent(key, key);
+        if (previous != null) {
+            return;
+        }
+        log.warn("[GB35114级联] 上级 {}（{}）暂不注册：{}。证书就绪后自动恢复，期间不再重复提示",
+                platform.getServerGBId(), platform.getName(), reason);
     }
 
     private void sendUnRegister(Platform platform, SipTransactionInfo sipTransactionInfo) {

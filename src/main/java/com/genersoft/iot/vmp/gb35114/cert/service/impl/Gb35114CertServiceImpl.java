@@ -161,6 +161,10 @@ public class Gb35114CertServiceImpl implements IGb35114CertService {
             fillSubjectFromCert(ca, identity.certificate);
             caMapper.add(ca);
             return ca;
+        } catch (IllegalArgumentException | IllegalStateException | Gb35114Exception e) {
+            // 校验未通过属于正常业务拒绝，不是系统故障：记 warn、不带堆栈，原因原样透出
+            log.warn("[GB35114] 生成根 CA 被拒绝：{}", e.getMessage());
+            throw e;
         } catch (Exception e) {
             log.error("[GB35114] 生成根 CA 失败", e);
             throw new RuntimeException("生成根 CA 失败: " + e.getMessage(), e);
@@ -197,6 +201,9 @@ public class Gb35114CertServiceImpl implements IGb35114CertService {
             fillSubjectFromCert(ca, cert);
             caMapper.add(ca);
             return ca;
+        } catch (IllegalArgumentException | IllegalStateException | Gb35114Exception e) {
+            log.warn("[GB35114] 导入 CA 被拒绝：{}", e.getMessage());
+            throw e;
         } catch (Exception e) {
             log.error("[GB35114] 导入 CA 失败", e);
             throw new RuntimeException("导入 CA 失败: " + e.getMessage(), e);
@@ -434,6 +441,9 @@ public class Gb35114CertServiceImpl implements IGb35114CertService {
                         notBefore, notAfter, keyUsageBits(profile));
             }
             return persist(profile, identity, caId, validityDays, notBefore, notAfter);
+        } catch (IllegalArgumentException | IllegalStateException | Gb35114Exception e) {
+            log.warn("[GB35114] 创建服务端证书被拒绝：{}", e.getMessage());
+            throw e;
         } catch (Exception e) {
             log.error("[GB35114] 创建服务端证书失败", e);
             throw new RuntimeException("创建服务端证书失败: " + e.getMessage(), e);
@@ -470,6 +480,9 @@ public class Gb35114CertServiceImpl implements IGb35114CertService {
             // 回读一次：hasKey 等列由 SQL 计算，直接返回内存对象会让页面把「私钥已就绪」
             // 的待签发记录显示成「无私钥」，与列表页不一致。
             return reload(cert);
+        } catch (IllegalArgumentException | IllegalStateException | Gb35114Exception e) {
+            log.warn("[GB35114] 创建证书请求被拒绝：{}", e.getMessage());
+            throw e;
         } catch (Exception e) {
             log.error("[GB35114] 创建证书请求失败", e);
             throw new RuntimeException("创建证书请求失败: " + e.getMessage(), e);
@@ -504,6 +517,9 @@ public class Gb35114CertServiceImpl implements IGb35114CertService {
                     fingerprintOf(x509));
             Gb35114Cert completed = certMapper.queryLite(certId);
             return completed;
+        } catch (IllegalArgumentException | IllegalStateException | Gb35114Exception e) {
+            log.warn("[GB35114] 回填证书被拒绝：{}", e.getMessage());
+            throw e;
         } catch (Exception e) {
             log.error("[GB35114] 回填证书失败", e);
             throw new RuntimeException("回填证书失败: " + e.getMessage(), e);
@@ -583,6 +599,9 @@ public class Gb35114CertServiceImpl implements IGb35114CertService {
                     CERT_TIME.format(notBefore.toInstant()), CERT_TIME.format(notAfter.toInstant()),
                     caId, validityDays, normalizeKeyUsage(cert), fingerprintOf(issued.certificate));
             return certMapper.queryLite(certId);
+        } catch (IllegalArgumentException | IllegalStateException | Gb35114Exception e) {
+            log.warn("[GB35114] 签发服务端证书被拒绝：{}", e.getMessage());
+            throw e;
         } catch (Exception e) {
             log.error("[GB35114] 签发服务端证书失败", e);
             throw new RuntimeException("签发服务端证书失败: " + e.getMessage(), e);
@@ -693,6 +712,9 @@ public class Gb35114CertServiceImpl implements IGb35114CertService {
             cert.setCreateTime(DateUtil.getNow());
             certMapper.add(cert);
             return cert;
+        } catch (IllegalArgumentException | IllegalStateException | Gb35114Exception e) {
+            log.warn("[GB35114] 由下级 CSR 签发证书被拒绝：{}", e.getMessage());
+            throw e;
         } catch (Exception e) {
             log.error("[GB35114] 由下级 CSR 签发证书失败", e);
             throw new RuntimeException("签发证书失败: " + e.getMessage(), e);
@@ -1014,8 +1036,10 @@ public class Gb35114CertServiceImpl implements IGb35114CertService {
         }
         // 与 loadIdentity 同理：待签发记录没有证书内容，先给出可读的原因，
         // 而不是让 null 在 loadCertificate 里变成 StringReader(null) 的 NPE。
+        // 抛 Gb35114Exception 而不是 IllegalStateException：这是「证书还没配好」的正常业务状态，
+        // 调用方（级联注册等）按 warn 处理；IllegalStateException 会冲出定时任务被当成系统故障。
         if (cert.getCertPem() == null || cert.getCertPem().isEmpty()) {
-            throw new IllegalStateException("证书 #" + id + " 类型为 " + cert.getType()
+            throw new Gb35114Exception("证书 #" + id + " 类型为 " + cert.getType()
                     + " 尚未签发（无证书内容），不能使用；请先完成签发或回填证书");
         }
         try {
@@ -1045,15 +1069,18 @@ public class Gb35114CertServiceImpl implements IGb35114CertService {
         // 过期只告警不拦截（策略见 rejectBecauseExpired）
         rejectBecauseExpired(cert, DateUtil.getNow(), "出站签名");
         if (cert.getKeyPem() == null || cert.getKeyPem().isEmpty()) {
-            throw new IllegalStateException("证书 #" + id + " 类型为 " + cert.getType()
+            throw new Gb35114Exception("证书 #" + id + " 类型为 " + cert.getType()
                     + "，本平台不持有私钥，不能用于本平台签名");
         }
         // 待签发记录（只有 CSR 与私钥，证书内容为空）不能用于签名。不在这里拦的话，
         // null 会一路传到 Gb35114CertUtil.loadCertificate 的 new StringReader(pem)，
         // 报成「加载身份失败: Cannot invoke "String.length()" because "s" is null」，
         // 完全看不出真实原因是「证书还没签发」。
+        // 抛 Gb35114Exception（与上面「已吊销」「不持有私钥」同类型）：这是「证书还没配好」
+        // 的正常业务状态，与设备注册侧的口径一致 —— 调用方按 warn 处理；抛 IllegalStateException
+        // 会冲出级联注册的定时任务，被 Spring 记成「Unexpected error in scheduled task」。
         if (cert.getCertPem() == null || cert.getCertPem().isEmpty()) {
-            throw new IllegalStateException("证书 #" + id + " 类型为 " + cert.getType()
+            throw new Gb35114Exception("证书 #" + id + " 类型为 " + cert.getType()
                     + " 尚未签发（无证书内容），不能用于本平台签名；请先完成签发或回填证书");
         }
         String keyPem = Gb35114KeyProtector.decrypt(config.getKeyEncryptPassword(), cert.getKeyPem());
@@ -2098,6 +2125,9 @@ public class Gb35114CertServiceImpl implements IGb35114CertService {
             Gb35114Cert saved = reload(cert);
             attachIssuerWarning(saved, x509);
             return saved;
+        } catch (IllegalArgumentException | IllegalStateException | Gb35114Exception e) {
+            log.warn("[GB35114] 导入证书被拒绝：{}", e.getMessage());
+            throw e;
         } catch (Exception e) {
             log.error("[GB35114] 导入证书失败", e);
             throw new RuntimeException("导入证书失败: " + e.getMessage(), e);

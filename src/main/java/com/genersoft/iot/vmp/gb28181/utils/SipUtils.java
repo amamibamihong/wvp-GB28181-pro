@@ -205,6 +205,26 @@ public class SipUtils {
     }
 
     public static Gb28181Sdp parseSDP(String sdpStr) throws SdpParseException {
+        try {
+            return doParseSDP(sdpStr);
+        } catch (SdpParseException e) {
+            // 部分设备（实测海康 IP Camera）回的 SDP 里 o= 与 c= 行不填地址，
+            // 形如 "o=<id> 1549 1549 IN IP4 " / "c=IN IP4 "。javax.sdp 的
+            // OriginFieldParser 严格校验字段个数，会抛 "Missing host name"，
+            // 导致整个 SDP 解析失败、ACK 发不出去、点播超时。
+            // 这两处地址在本项目里从未被当作连接地址使用（连接地址取自 SIP
+            // 消息的 remote address），补一个占位地址只是为了通过解析。
+            // 只在解析失败时修补，正常设备的 SDP 不会走到这里。
+            String patched = patchEmptySdpAddress(sdpStr);
+            if (patched == null) {
+                throw e;
+            }
+            log.warn("[SDP] 解析失败，o=/c= 行地址为空，补占位地址后重试。原因：{}", e.getMessage());
+            return doParseSDP(patched);
+        }
+    }
+
+    private static Gb28181Sdp doParseSDP(String sdpStr) throws SdpParseException {
 
         // jainSip不支持y= f=字段， 移除以解析。
         int ssrcIndex = sdpStr.indexOf("y=");
@@ -230,6 +250,39 @@ public class SipUtils {
             sdp = SdpFactory.getInstance().createSessionDescription(sdpBuffer.toString());
         }
         return Gb28181Sdp.getInstance(sdp, ssrc, mediaDescription);
+    }
+
+    /**
+     * 为 SDP 中地址为空的 o= / c= 行补占位地址。
+     *
+     * <p>格式参考 RFC 4566：
+     * <pre>
+     * o=&lt;username&gt; &lt;sess-id&gt; &lt;sess-version&gt; &lt;nettype&gt; &lt;addrtype&gt; &lt;unicast-address&gt;
+     * c=&lt;nettype&gt; &lt;addrtype&gt; &lt;connection-address&gt;
+     * </pre>
+     * 地址为空时字段数分别为 5 和 2，据此判断。
+     *
+     * @return 修补后的 SDP；未发现空地址返回 {@code null}，调用方据此判断无需重试。
+     */
+    private static String patchEmptySdpAddress(String sdpStr) {
+        if (sdpStr == null || sdpStr.isEmpty()) {
+            return null;
+        }
+        String[] lines = sdpStr.split("\\r?\\n");
+        boolean patched = false;
+        StringBuilder sb = new StringBuilder();
+        for (String line : lines) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("o=") && trimmed.split("\\s+").length == 5) {
+                trimmed = trimmed + " 0.0.0.0";
+                patched = true;
+            }else if (trimmed.startsWith("c=") && trimmed.split("\\s+").length == 2) {
+                trimmed = trimmed + " 0.0.0.0";
+                patched = true;
+            }
+            sb.append(trimmed).append("\r\n");
+        }
+        return patched ? sb.toString() : null;
     }
 
     public static String getSsrcFromSdp(String sdpStr) {

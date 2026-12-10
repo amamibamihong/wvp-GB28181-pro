@@ -14,6 +14,7 @@ import com.genersoft.iot.vmp.gb28181.transmit.cmd.ISIPCommanderForPlatform;
 import com.genersoft.iot.vmp.gb28181.transmit.cmd.SIPRequestHeaderPlarformProvider;
 import com.genersoft.iot.vmp.gb28181.utils.SipUtils;
 import com.genersoft.iot.vmp.gb35114.sip.Gb35114DeviceStateMachine;
+import com.genersoft.iot.vmp.gb35114.sip.Gb35114Exception;
 import com.genersoft.iot.vmp.gb35114.sip.Gb35114SecurityService;
 import com.genersoft.iot.vmp.gb35114.sip.Gb35114SipHeaders;
 import com.genersoft.iot.vmp.gb35114.sip.Gb35114VkekPeriod;
@@ -155,7 +156,15 @@ public class SIPCommanderForPlatform implements ISIPCommanderForPlatform {
                     Gb35114DeviceStateMachine machine = gb35114SecurityService.uacStateMachine(
                             parentPlatform.getDeviceGBId(), parentPlatform.getServerGBId(),
                             parentPlatform.getDeviceCertId(), parentPlatform.getPlatformCertId());
-                    if (machine != null) {
+                    if (machine == null) {
+                        // 没有设备证书就签不了 sign1：这条 REGISTER 发出去也不可能完成国密握手，
+                        // 对端要么回国密挑战（应答不了），要么退回 Digest（静默降级成明文）。
+                        // 所以直接按「证书未就绪」拒绝，由调用方按 warn 处理并提示去绑定证书。
+                        // 注销（isRegister=false）不在此列：它不需要 Authorization，照常发出。
+                        if (isRegister) {
+                            throw noDeviceCert(parentPlatform);
+                        }
+                    } else {
                         String capability = machine.initialAuthorization();
                         Gb35114SipHeaders.addRawHeader(request, "Authorization", capability);
                     }
@@ -172,8 +181,7 @@ public class SIPCommanderForPlatform implements ISIPCommanderForPlatform {
                             parentPlatform.getDeviceGBId(), parentPlatform.getServerGBId(),
                             parentPlatform.getDeviceCertId(), parentPlatform.getPlatformCertId());
                     if (machine == null) {
-                        log.error("[GB35114级联] 未配置设备证书，无法应答国密挑战");
-                        throw new SipException("GB35114 device certificate not configured");
+                        throw noDeviceCert(parentPlatform);
                     }
                     String authorization = machine.authorizeWithChallenge(Gb35114SipHeaders.value(www));
                     Gb35114SipHeaders.addRawHeader(request, "Authorization", authorization);
@@ -203,6 +211,19 @@ public class SIPCommanderForPlatform implements ISIPCommanderForPlatform {
                     errorEvent.response(event);
                 }
             }, okEvent, 2000L);
+    }
+
+    /**
+     * 「国密接入的上级没有可用设备证书」时抛出的业务拒绝。
+     *
+     * <p>与旧写法（log.error + SipException）相比：抛的是 {@link Gb35114Exception}，
+     * 调用方（{@code PlatformServiceImpl#sendRegister}）据此把它当成「证书未就绪」
+     * 按 warn 去重记录，而不是命令发送失败。
+     */
+    private Gb35114Exception noDeviceCert(Platform parentPlatform) {
+        return new Gb35114Exception("上级 " + parentPlatform.getServerGBId() + " 配置为国密接入（registerWay="
+                + parentPlatform.getRegisterWay() + "），但本平台没有可用的设备证书，无法签名注册"
+                + "；请在国密证书管理页签发并绑定设备证书");
     }
 
     @Override
